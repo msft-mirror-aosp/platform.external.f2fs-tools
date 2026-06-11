@@ -26,13 +26,15 @@
 #define DB2_PATH "/mnt/androidwritable/0/emulated/0/Android/data/database_file2"
 #define FILE_PATH "/data/testfile"
 
-#define F2FS_BLKSIZE 4096
-#define BLKS_TO_SECTOR_BITS 3
-#define BLOCK 4096
-#define BLOCKS (2 * BLOCK)
+#define F2FS_MAX_BLKSIZE 65536
+#define MAX_BLOCKS (2 * F2FS_MAX_BLKSIZE)
 
-char buf[BLOCKS];
-char cmd[BLOCK];
+char buf[MAX_BLOCKS];
+char cmd[F2FS_MAX_BLKSIZE];
+
+unsigned int f2fs_blksize;
+unsigned int sectors_per_blk;
+unsigned int blocks_size;
 
 static int run(const char *cmd)
 {
@@ -70,9 +72,9 @@ static int test_atomic_write(char *path)
 		printf("ioctl failed errno:%d\n", errno);
 		return -1;
 	}
-	printf("\tWrite to the %dkB ... \n", BLOCKS / 1024);
-	written = write(db, buf, BLOCKS);
-	if (written != BLOCKS) {
+	printf("\tWrite to the %dkB ... \n", blocks_size / 1024);
+	written = write(db, buf, blocks_size);
+	if (written != blocks_size) {
 		printf("write fail written:%d, errno:%d\n", written, errno);
 		return -1;
 	}
@@ -108,10 +110,10 @@ static int test_bad_write_call(char *path)
 		return -1;
 	}
 
-	/* 8KB-sized buffer, but submit 100 MB size */
-	printf("\tWrite to the %dkB ... \n", BLOCKS / 1024);
+	/* 128KB-sized buffer, but submit 100 MB size */
+	printf("\tWrite to the %dkB ... \n", blocks_size / 1024);
 	written = write(fd, buf, large_size);
-	if (written != BLOCKS)
+	if (written != blocks_size)
 		printf("Ok: write fail written:%d, errno:%d\n", written, errno);
 	close(fd);
 
@@ -126,11 +128,11 @@ static int test_bad_write_call(char *path)
 		return -1;
 	}
 
-	blocks = (long long)sb.st_size / F2FS_BLKSIZE;
-	if (sb.st_size % F2FS_BLKSIZE)
+	blocks = (long long)sb.st_size / f2fs_blksize;
+	if (sb.st_size % f2fs_blksize)
 		blocks++;
 
-	if (blocks << BLKS_TO_SECTOR_BITS != (long long)sb.st_blocks) {
+	if (blocks * sectors_per_blk != (long long)sb.st_blocks) {
 		printf("FAIL: Mismatch i_size and i_blocks: %lld %lld\n",
 			(long long)sb.st_size, (long long)sb.st_blocks);
 		printf("FAIL: missing patch "
@@ -143,7 +145,11 @@ static int test_bad_write_call(char *path)
 
 int main(void)
 {
-	memset(buf, 0xff, BLOCKS);
+	f2fs_blksize = getpagesize();
+	blocks_size = 2 * f2fs_blksize;
+	sectors_per_blk = f2fs_blksize / 512;
+
+	memset(buf, 0xff, blocks_size);
 
 	printf("# Test 0: Check F2FS support\n");
 	run("cat /proc/filesystems");
