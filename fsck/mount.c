@@ -281,6 +281,7 @@ void print_inode_info(struct f2fs_sb_info *sbi,
 	u32 namelen = le32_to_cpu(inode->i_namelen);
 	int enc_name = file_enc_name(inode);
 	int ofs = get_extra_isize(node);
+	u32 addrs;
 
 	pretty_print_filename(inode->i_name, namelen, en, enc_name);
 	if (name && en[0]) {
@@ -350,7 +351,8 @@ void print_inode_info(struct f2fs_sb_info *sbi,
 		}
 	}
 
-	for (i = 0; i < ADDRS_PER_INODE(inode); i++) {
+	addrs = ADDRS_PER_INODE(inode);
+	for (i = 0; i < addrs; i++) {
 		block_t blkaddr;
 		char *flag = "";
 
@@ -731,6 +733,9 @@ static char *stop_reason_str[] = {
 	[STOP_CP_REASON_NO_SEGMENT]		= "no_segment",
 	[STOP_CP_REASON_CORRUPTED_FREE_BITMAP]	= "corrupted_free_bitmap",
 	[STOP_CP_REASON_CORRUPTED_NID]		= "corrupted nid",
+	[STOP_CP_REASON_READ_META]		= "read_meta_fail",
+	[STOP_CP_REASON_READ_NODE]		= "read_node_fail",
+	[STOP_CP_REASON_READ_DATA]		= "read_data_fail",
 };
 
 void print_sb_stop_reason(struct f2fs_super_block *sb)
@@ -769,6 +774,7 @@ static char *errors_str[] = {
 	[ERROR_CORRUPTED_XATTR]			= "corrupted_xattr",
 	[ERROR_INVALID_NODE_REFERENCE]		= "invalid_node_reference",
 	[ERROR_INCONSISTENT_NAT]		= "inconsistent_nat",
+	[ERROR_INCONSISTENT_ORPHAN]		= "inconsistent_orphan",
 };
 
 void print_sb_errors(struct f2fs_super_block *sb)
@@ -2249,7 +2255,7 @@ static int build_curseg(struct f2fs_sb_info *sbi)
 	SM_I(sbi)->curseg_array = array;
 
 	for (i = 0; i < NR_CURSEG_TYPE; i++) {
-		array[i].sum_blk = calloc(F2FS_SUM_BLKSIZE, 1);
+		array[i].sum_blk = calloc(F2FS_BLKSIZE, 1);
 		if (!array[i].sum_blk) {
 			MSG(1, "\tError: Calloc failed for build_curseg!!\n");
 			goto seg_cleanup;
@@ -2510,6 +2516,8 @@ void update_data_blkaddr(struct f2fs_sb_info *sbi, nid_t nid,
 	int ret;
 
 	if (node_blk == NULL) {
+		struct seg_entry *se;
+
 		node_blk = (struct f2fs_node *)calloc(F2FS_BLKSIZE, 1);
 		ASSERT(node_blk);
 
@@ -2519,6 +2527,13 @@ void update_data_blkaddr(struct f2fs_sb_info *sbi, nid_t nid,
 		ret = dev_read_block(node_blk, ni.blk_addr);
 		ASSERT(ret >= 0);
 		node_blk_alloced = true;
+
+		se = get_seg_entry(sbi, GET_SEGNO(sbi, ni.blk_addr));
+		if (IS_DATASEG(se->type)) {
+			ERR_MSG("NAT and SIT is inconsistent: ino: %u, nid: %u, blkaddr: %u, segtype: %d",
+				ni.ino, ni.nid, ni.blk_addr, se->type);
+			ASSERT(0);
+		}
 	}
 
 	/* check its block address */
@@ -3878,6 +3893,7 @@ int f2fs_find_fsync_inode(struct f2fs_sb_info *sbi, struct list_head *head)
 
 	while (1) {
 		struct fsync_inode_entry *entry;
+		struct f2fs_nat_entry nat_entry;
 
 		if (!f2fs_is_valid_blkaddr(sbi, blkaddr, META_POR))
 			break;
@@ -3902,8 +3918,24 @@ int f2fs_find_fsync_inode(struct f2fs_sb_info *sbi, struct list_head *head)
 		}
 		entry->blkaddr = blkaddr;
 
-		if (IS_INODE(node_blk) && is_dent_dnode(node_blk))
+		if (IS_INODE(node_blk) && is_dent_dnode(node_blk)) {
+			get_nat_entry(sbi, ino_of_node(node_blk), &nat_entry);
+			if (is_valid_data_blkaddr(nat_entry.block_addr)) {
+				ASSERT_MSG("Invalid dent flag: blkaddr: 0x%x, "
+					"ino: %u, is_dent: %d, nat entry blkaddr: 0x%x\n",
+					blkaddr, ino_of_node(node_blk), is_dent_dnode(node_blk),
+					nat_entry.block_addr);
+				if (c.fix_on && f2fs_dev_is_writable()) {
+					FIX_MSG("Clear dent flag: blkaddr: 0x%x, ino: %u\n",
+						blkaddr, ino_of_node(node_blk));
+					set_dentry_mark(node_blk, 0);
+					err = update_inode(sbi, node_blk, &blkaddr);
+					ASSERT(err >= 0);
+					goto next;
+				}
+			}
 			entry->last_dentry = blkaddr;
+		}
 next:
 		blkaddr = next_blkaddr_of_node(node_blk);
 
