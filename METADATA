@@ -11,13 +11,13 @@ third_party {
   }
   last_upgrade_date {
     year: 2026
-    month: 6
-    day: 30
+    month: 1
+    day: 3
   }
   homepage: "https://git.kernel.org/pub/scm/linux/kernel/git/jaegeuk/f2fs-tools.git/"
   identifier {
     type: "Git"
     value: "https://git.kernel.org/pub/scm/linux/kernel/git/jaegeuk/f2fs-tools.git"
-    version: "db273691926d9961f82143f11835f5f1f82420e8"
+    version: "3ab67256d83a8323b92992155b99c3365c0964f6"
   }
 }

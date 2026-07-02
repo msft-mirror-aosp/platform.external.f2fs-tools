@@ -97,23 +97,6 @@ static void *xmalloc(size_t size)
 
 static void *aligned_xalloc(size_t alignment, size_t size)
 {
-	long page_size = F2FS_DEFAULT_BLKSIZE;
-
-#ifdef _SC_PAGESIZE
-	page_size = sysconf(_SC_PAGESIZE);
-	if (page_size < 0)
-		page_size = F2FS_DEFAULT_BLKSIZE;
-#endif
-
-	/*
-	 * On systems with large page sizes (e.g., 16KB/64KB), alignment and
-	 * allocation size must be page-aligned to satisfy madvise().
-	 */
-	if (alignment < (size_t)page_size)
-		alignment = page_size;
-
-	size = roundup(size, alignment);
-
 	void *p = aligned_alloc(alignment, size);
 
 	if (!p)
@@ -491,7 +474,7 @@ static void do_fadvise(int argc, char **argv, const struct cmd_desc *cmd)
 		exit(1);
 	}
 
-	fd = xopen(argv[4], O_RDONLY, 0);
+	fd = xopen(argv[4], O_RDWR, 0);
 
 	if (!strcmp(argv[1], "willneed")) {
 		advice = POSIX_FADV_WILLNEED;
@@ -1374,13 +1357,8 @@ static void do_randread(int argc, char **argv, const struct cmd_desc *cmd)
 }
 
 #define fiemap_desc "get block address in file"
-#define fiemap_help							\
-"f2fs_io fiemap [offset in 4kb] [count in 4kb] [file_path] {flags}\n\n"	\
-"flags: bitmask with optional combinations of:\n"			\
-"0: no extra actions, by default\n"					\
-"1: sync file data before map\n"					\
-"2: map extended attribute tree\n"					\
-"4: request caching of the extents\n"					\
+#define fiemap_help					\
+"f2fs_io fiemap [offset in 4kb] [count in 4kb] [file_path]\n\n"\
 
 #if defined(HAVE_LINUX_FIEMAP_H) && defined(HAVE_LINUX_FS_H)
 static void do_fiemap(int argc, char **argv, const struct cmd_desc *cmd)
@@ -1388,10 +1366,10 @@ static void do_fiemap(int argc, char **argv, const struct cmd_desc *cmd)
 	unsigned int i;
 	int fd, extents_mem_size;
 	u64 start, length;
-	u32 mapped_extents, flags = 0;
+	u32 mapped_extents;
 	struct fiemap *fm = xmalloc(sizeof(struct fiemap));
 
-	if (argc < 4 || argc > 5) {
+	if (argc != 4) {
 		fputs("Excess arguments\n\n", stderr);
 		fputs(cmd->cmd_help, stderr);
 		exit(1);
@@ -1400,11 +1378,8 @@ static void do_fiemap(int argc, char **argv, const struct cmd_desc *cmd)
 	memset(fm, 0, sizeof(struct fiemap));
 	start = (u64)atoi(argv[1]) * F2FS_DEFAULT_BLKSIZE;
 	length = (u64)atoi(argv[2]) * F2FS_DEFAULT_BLKSIZE;
-	if (argc == 5)
-		flags = (u32)atoi(argv[4]);
 	fm->fm_start = start;
 	fm->fm_length = length;
-	fm->fm_flags = flags;
 
 	fd = xopen(argv[3], O_RDONLY | O_LARGEFILE, 0);
 
@@ -1422,7 +1397,6 @@ static void do_fiemap(int argc, char **argv, const struct cmd_desc *cmd)
 	memset(fm, 0, sizeof(struct fiemap) + extents_mem_size);
 	fm->fm_start = start;
 	fm->fm_length = length;
-	fm->fm_flags = flags;
 	fm->fm_extent_count = mapped_extents;
 
 	if (ioctl(fd, FS_IOC_FIEMAP, fm) < 0)
@@ -1489,47 +1463,33 @@ static void do_gc_urgent(int argc, char **argv, const struct cmd_desc *cmd)
 
 #define defrag_file_desc "do defragment on file"
 #define defrag_file_help						\
-"f2fs_io defrag_file [file_path] - defrag whole file automatically\n"	\
 "f2fs_io defrag_file [start] [length] [file_path]\n\n"		\
 "  start     : start offset of defragment region, unit: bytes\n"	\
 "  length    : bytes number of defragment region\n"			\
 
 static void do_defrag_file(int argc, char **argv, const struct cmd_desc *cmd)
 {
-	struct stat st;
 	struct f2fs_defragment df;
-	int ret, fd;
 	u64 len;
+	int ret, fd;
 
-	if (argc != 2 && argc != 4) {
+	if (argc != 4) {
 		fputs("Excess arguments\n\n", stderr);
 		fputs(cmd->cmd_help, stderr);
 		exit(1);
 	}
 
-	if (argc == 2) {
-		fd = xopen(argv[1], O_RDWR, 0);
-		if (fstat(fd, &st) != 0)
-			die_errno("fstat failed");
+	df.start = atoll(argv[1]);
+	df.len = len = atoll(argv[2]);
 
-		df.start = 0;
-		df.len = ((u64)st.st_size + F2FS_DEFAULT_BLKSIZE - 1)
-				& ~(F2FS_DEFAULT_BLKSIZE - 1);
-	} else {
-		fd = xopen(argv[3], O_RDWR, 0);
-		df.start = atoll(argv[1]);
-		df.len = atoll(argv[2]);
-	}
-
-	len = df.len;
+	fd = xopen(argv[3], O_RDWR, 0);
 
 	ret = ioctl(fd, F2FS_IOC_DEFRAGMENT, &df);
 	if (ret < 0)
 		die_errno("F2FS_IOC_DEFRAGMENT failed");
 
 	printf("defrag %s in region[%"PRIu64", %"PRIu64"]\n",
-			(argc == 2) ? argv[1] : argv[3],
-			df.start, df.start + len);
+			argv[3], df.start, df.start + len);
 	exit(0);
 }
 
@@ -2098,7 +2058,7 @@ static void do_listxattr(int argc, char **argv, const struct cmd_desc *cmd)
 
 static void do_setxattr(int argc, char **argv, const struct cmd_desc *cmd)
 {
-	int ret, len;
+	int ret;
 	char *value;
 	unsigned char tmp;
 
@@ -2111,17 +2071,15 @@ static void do_setxattr(int argc, char **argv, const struct cmd_desc *cmd)
 	if (!strcmp(argv[1], F2FS_SYSTEM_ADVISE_NAME)) {
 		tmp = strtoul(argv[2], NULL, 0);
 		value = (char *)&tmp;
-		len = 1;
 	} else {
 		value = argv[2];
-		len = strlen(value);
 	}
 
-	ret = setxattr(argv[3], argv[1], value, len, XATTR_CREATE);
+	ret = setxattr(argv[3], argv[1], value, strlen(argv[2]), XATTR_CREATE);
 	printf("setxattr %s CREATE: name: %s, value: %s: ret=%d\n",
 			argv[3], argv[1], argv[2], ret);
 	if (ret < 0 && errno == EEXIST) {
-		ret = setxattr(argv[3], argv[1], value, len, XATTR_REPLACE);
+		ret = setxattr(argv[3], argv[1], value, strlen(argv[2]), XATTR_REPLACE);
 		printf("setxattr %s REPLACE: name: %s, value: %s: ret=%d\n",
 				argv[3], argv[1], argv[2], ret);
 	}

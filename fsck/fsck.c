@@ -1063,16 +1063,14 @@ check_next:
 			}
 		}
 
-		if (c.feature & F2FS_FEATURE_FLEXIBLE_INLINE_XATTR) {
+		if ((c.feature & F2FS_FEATURE_FLEXIBLE_INLINE_XATTR) &&
+			(node_blk->i.i_inline & F2FS_INLINE_XATTR)) {
 			unsigned int inline_size =
 				le16_to_cpu(node_blk->i.i_inline_xattr_size);
 
 			if (time_to_inject(FAULT_INODE) ||
-					inline_size > MAX_INLINE_XATTR_SIZE ||
-					(inline_size != 0 &&
-					 inline_size < MIN_INLINE_XATTR_SIZE) ||
-					((node_blk->i.i_inline & F2FS_INLINE_XATTR) &&
-					 !inline_size)) {
+					(!inline_size ||
+					inline_size > MAX_INLINE_XATTR_SIZE)) {
 				ASSERT_MSG("[0x%x] wrong inline_xattr_size:%u",
 						nid, inline_size);
 				if (c.fix_on) {
@@ -1518,9 +1516,8 @@ int fsck_chk_dnode_blk(struct f2fs_sb_info *sbi, struct f2fs_inode *inode,
 	bool compressed = i_flags & F2FS_COMPR_FL;
 	bool compr_rel = inode->i_inline & F2FS_COMPRESS_RELEASED;
 	u32 cluster_size = 1 << inode->i_log_cluster_size;
-	u32 addrs = ADDRS_PER_BLOCK(inode);
 
-	for (idx = 0; idx < addrs; idx++, child->pgofs++) {
+	for (idx = 0; idx < ADDRS_PER_BLOCK(inode); idx++, child->pgofs++) {
 		block_t blkaddr = le32_to_cpu(node_blk->dn.addr[idx]);
 
 		check_extent_info(child, blkaddr, 0);
@@ -2275,17 +2272,6 @@ int fsck_chk_orphan_node(struct f2fs_sb_info *sbi)
 
 		ASSERT(ret >= 0);
 		entry_count = le32_to_cpu(F2FS_ORPHAN_BLOCK_FOOTER(orphan_blk)->entry_count);
-		if (entry_count > F2FS_ORPHANS_PER_BLOCK) {
-			ASSERT_MSG("wrong orphan entry_count: %u", entry_count);
-			entry_count = 0;
-			if (f2fs_dev_is_writable() && c.fix_on) {
-				FIX_MSG("reset orphan entry_count to 0");
-				F2FS_ORPHAN_BLOCK_FOOTER(new_blk)->entry_count = 0;
-				ret = dev_write_block(new_blk, start_blk + i,
-						      WRITE_LIFE_NONE);
-				ASSERT(ret >= 0);
-			}
-		}
 
 		for (j = 0; j < entry_count; j++) {
 			nid_t ino = le32_to_cpu(orphan_blk->ino[j]);
@@ -3025,94 +3011,6 @@ int check_sit_types(struct f2fs_sb_info *sbi)
 	}
 	return err;
 }
-enum type_fix   {
-	TYPE_DATA,		/* fix sit->type of empty node segment to data */
-	TYPE_NODE,		/* fix sit->type of empty data segment to node */
-	TYPE_DATA_TEMP,		/* fix inconsistent sit->type temperature of data segment */
-	TYPE_NODE_TEMP,		/* fix inconsistent sit->type temperature of node segment */
-	TYPE_MIGRATE,		/* migrate node segments in mixed section */
-};
-static bool fix_section_type(struct f2fs_sb_info *sbi, unsigned int secno,
-				unsigned char type, enum type_fix type_fix)
-{
-	unsigned int segno = secno * sbi->segs_per_sec;
-	unsigned int end_segno = segno + sbi->segs_per_sec;
-	unsigned int empty = 0;
-	bool fixed = false;
-
-	for (; segno < end_segno; segno++) {
-		struct seg_entry *se = get_seg_entry(sbi, segno);
-
-		if (type_fix == TYPE_DATA) {
-			if (se->valid_blocks)
-				continue;
-			DBG(1, "wrong sit->type (%d) in DATA secno:%d segno:%d\n",
-				se->type, secno, segno);
-			if (!c.fix_on)
-				continue;
-			FIX_MSG("Fix wrong sit->type (%d -> %d) in DATA secno (%u), segno (%d)",
-				se->type, type, secno, segno);
-			se->type = type;
-			empty++;
-			fixed = true;
-			continue;
-		}
-	}
-
-	if (fixed && type_fix == TYPE_DATA)
-		FIX_MSG("Fix wrong sit->type in DATA secno (%u), totally %d empty segment(s)",
-			secno, empty);
-
-	return fixed;
-}
-
-static bool check_large_section_types(struct f2fs_sb_info *sbi)
-{
-	unsigned int secno;
-	bool fixed = false;
-
-	if (sbi->segs_per_sec <= 1)
-		return 0;
-
-	for (secno = 0; secno < sbi->total_sections; secno++) {
-		struct seg_entry *se;
-		unsigned int segno = secno * sbi->segs_per_sec;
-		unsigned int end_segno = segno + sbi->segs_per_sec;
-		unsigned short data_seg = 0;
-		unsigned short node_seg = 0;
-		unsigned short empty_node_seg = 0;
-		unsigned char data_type = NO_CHECK_TYPE;
-
-		if (IS_CUR_SECNO(sbi, secno))
-			continue;
-
-		for (; segno < end_segno; segno++) {
-			se = get_seg_entry(sbi, segno);
-			if (IS_DATASEG(se->type)) {
-				if (se->valid_blocks) {
-					data_seg++;
-					data_type = se->type;
-				}
-			} else {
-				if (se->valid_blocks)
-					node_seg++;
-				else
-					empty_node_seg++;
-			}
-		}
-
-		/* skip free section */
-		if (!data_seg && !node_seg)
-			continue;
-
-		/* data section, fix sit->type of empty node segment to data */
-		if (data_seg && !node_seg && empty_node_seg) {
-			if (fix_section_type(sbi, secno, data_type, TYPE_DATA))
-				fixed = true;
-		}
-	}
-	return fixed;
-}
 
 static struct f2fs_node *fsck_get_lpf(struct f2fs_sb_info *sbi)
 {
@@ -3275,7 +3173,7 @@ static void fsck_disconnect_file_dnode(struct f2fs_sb_info *sbi,
 {
 	struct f2fs_node *node;
 	struct node_info ni;
-	u32 addr, addr_per_block;
+	u32 addr;
 	int i, err;
 
 	node = calloc(F2FS_BLKSIZE, 1);
@@ -3289,8 +3187,7 @@ static void fsck_disconnect_file_dnode(struct f2fs_sb_info *sbi,
 	release_block_cnt(sbi, dealloc);
 	release_block(sbi, ni.blk_addr, dealloc);
 
-	addr_per_block = ADDRS_PER_BLOCK(inode);
-	for (i = 0; i < addr_per_block; i++) {
+	for (i = 0; i < ADDRS_PER_BLOCK(inode); i++) {
 		addr = le32_to_cpu(node->dn.addr[i]);
 		if (!addr)
 			continue;
@@ -3405,10 +3302,8 @@ static void fsck_disconnect_file(struct f2fs_sb_info *sbi, nid_t ino,
 
 	/* clear data counters */
 	if (!(node->i.i_inline & (F2FS_INLINE_DATA | F2FS_INLINE_DENTRY))) {
-		u32 addrs = ADDRS_PER_INODE(&node->i);
-
 		ofs = get_extra_isize(node);
-		for (i = 0; i < addrs; i++) {
+		for (i = 0; i < ADDRS_PER_INODE(&node->i); i++) {
 			block_t addr = le32_to_cpu(node->i.i_addr[ofs + i]);
 			if (!addr)
 				continue;
@@ -3933,9 +3828,6 @@ int fsck_verify(struct f2fs_sb_info *sbi)
 
 	printf("[FSCK] fixing SIT types\n");
 	if (check_sit_types(sbi) != 0)
-		force = 1;
-
-	if (check_large_section_types(sbi))
 		force = 1;
 
 	printf("[FSCK] other corrupted bugs                          ");
